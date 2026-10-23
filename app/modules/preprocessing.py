@@ -356,6 +356,80 @@ def fallback_nearest_code_mapping(
     return coded
 
 
+def _parse_coding_response(response) -> dict:
+    content_type = response.headers.get("Content-Type", "")
+    content = None
+
+    if "application/json" in content_type.lower():
+        try:
+            content = response.json()["choices"][0]["message"]["content"]
+        except Exception:
+            content = None
+    if content is None:
+        content = response.text or ""
+
+    cleaned = (
+        remove_chain_of_thought(content)
+        .replace("json", "")
+        .replace("\\n", "")
+        .replace("\n", "")
+        .replace("`", "")
+        .replace("'", '"')
+    )
+    objects = extract_json_string(cleaned)
+    return objects[0] if objects and isinstance(objects[0], dict) else {}
+
+
+def code_missing_answers(
+    model: LLM,
+    system_prompt: str,
+    prompt_template: str,
+    survey_data: dict,
+    codebook: dict,
+    question: str,
+) -> dict:
+    max_retries = max(0, int(os.getenv("PREPROCESSING_MISSING_RETRIES", "2")))
+    batch_size = max(1, int(os.getenv("PREPROCESSING_RETRY_BATCH_SIZE", "50")))
+    recovered: dict = {}
+    pending = dict(survey_data)
+
+    for attempt in range(1, max_retries + 1):
+        if not pending:
+            break
+        keys = list(pending.keys())
+        for i in range(0, len(keys), batch_size):
+            batch = {k: pending[k] for k in keys[i : i + batch_size]}
+            user_prompt = (
+                prompt_template.format(survey_data=batch, codebook=codebook)
+                + f"\n\nThe survey data contains exactly {len(batch)} keys. "
+                f"Your dictionary must contain exactly {len(batch)} keys."
+            )
+            try:
+                response, _, _, _ = model.send(
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    timeout=calculate_timeout(len(batch)),
+                )
+                if response.status_code != 200:
+                    continue
+                parsed = _parse_coding_response(response)
+            except Exception:
+                logger.exception(
+                    "Retry for uncoded answers failed (question=%s, attempt=%s)",
+                    question,
+                    attempt,
+                )
+                continue
+
+            for key, value in parsed.items():
+                if key in batch and value:
+                    recovered[key] = value if isinstance(value, list) else [value]
+
+        pending = {k: v for k, v in pending.items() if k not in recovered}
+
+    return recovered
+
+
 def process_question(
     question: str,
     prompt_template: str,
@@ -379,9 +453,7 @@ def process_question(
         "retries": None,
         "model": None,
     }
-    max_overload_retries = max(
-        0, int(os.getenv("PREPROCESSING_UPSTREAM_RETRIES", "1"))
-    )
+    max_overload_retries = max(0, int(os.getenv("PREPROCESSING_UPSTREAM_RETRIES", "1")))
     overload_retry_count = 0
     overload_backoff_seconds = 1.0
     question_answer = None
@@ -405,76 +477,38 @@ def process_question(
         You are a highly skilled NLP model that classifies open ended survey answers into categories from a provided codebook.
 
         INPUT FORMAT RULES
-        - The input will consist of two parts: the survey data and the codebook.
-        - The survey data will be provided as a dictionary where keys are in the format `question_id-Response_ID` and values are the corresponding survey answers.
-        - The codebook will be provided as a dictionary where keys are code IDs and values are the corresponding code descriptions.
-        - The answer might not be exactly like the description of the code in terms of misspellings, variations or letter case, but it should be classified based on the closest match in meaning, content, and semantic.
+        - The input consists of two parts: the survey data and the codebook.
+        - Survey data: dictionary where keys are `question_id-Response_ID` and values are the survey answers.
+        - Codebook: dictionary where keys are integer code IDs and values are code descriptions. It may be written in Spanish.
+        - Answers may contain misspellings, variations or different letter case. Classify by closest meaning, content and semantics.
 
         OUTPUT FORMAT RULES
-        - You MUST respond ONLY with a valid Python dictionary.
-        - Do NOT output explanations, reasoning, comments, markdown, or chain-of-thought.
-        - Do NOT output any text before or after the dictionary.
-        - The output must be directly parseable with Python's ast.literal_eval().
+        - Respond ONLY with a valid Python dictionary parseable with ast.literal_eval().
+        - No explanations, reasoning, comments, markdown, or text before/after the dictionary.
+        - The output MUST contain exactly ONE entry per input key. The number of output keys MUST equal the number of input keys.
+        - Each value is a non-empty list of INTEGER code IDs taken from the codebook keys (not strings, not descriptions).
 
-        DICTIONARY STRUCTURE
-        The dictionary must follow this structure:
-
+        Example (numbers are code IDs):
         {
-            "question_id-Response_ID": ["code1", "code2"],
-            "question_id-Response_ID": ["codeX"]
+            "P1_1-101": [3],
+            "P1_1-102": [1, 5]
         }
 
-        NOTE: Each key corresponds to a specific survey answer, and the value is a list of integer codes (the key of the dictionary) from the codebook that best classify that answer.
-        NOTE: Do NOT return code descriptions, only the code IDs as integers.
-        NOTE: Do not restrict to only one code per answer. If multiple codes apply, return all relevant codes in a list.
-
         KEY RULES
-        - Keys MUST be the exact question_id-Response_ID from the input.
-        - Keys must NEVER be modified.
-        - Keys must be copied EXACTLY character-by-character from the input.
-        - Never translate, normalize, paraphrase, or regenerate keys.
-        - Never invent new keys.
-        - Never remove keys.
-
-        CRITICAL IDENTIFIER RULES
-        Identifiers such as question_id and Response_ID are immutable identifiers.
-
-        You MUST:
-        - Copy them exactly as they appear in the input
-        - Preserve every character
-        - Preserve capitalization
-        - Preserve punctuation
-
-        Allowed characters for identifiers are STRICTLY:
-        A-Z a-z 0-9 _ . -
-
-        Do NOT introduce any other characters.
-
-        The following are strictly forbidden:
-        - Chinese characters
-        - Full-width Unicode characters
-        - Accented characters
-        - Any non-ASCII symbol
-
-        If a key contains any character outside the allowed set, the output is invalid.
+        - Copy keys EXACTLY, character by character. Never modify, translate, normalize, reorder, invent or remove keys.
+        - Keys only contain the characters A-Z a-z 0-9 _ . -
+        - Never output Chinese, full-width, accented or any non-ASCII characters in keys.
 
         CLASSIFICATION RULES
-        - Each answer MUST receive at least one code.
-        - Always return a list of codes.
-        - Never return an empty list.
-        - Never leave an answer uncoded.
+        - EVERY answer MUST receive at least one code. Never skip an answer and never return an empty list.
+        - If several codes apply, return all of them in the list.
+        - Only use code IDs that exist in the codebook.
+        - If no category matches, use the code closest to "Incorrect mention", "Other", "None" or "Don't know" (e.g. "Otro", "Ninguno", "No sabe", "Mención incorrecta").
+        - If the codebook has no such code, use the most semantically similar code anyway.
+        - Gibberish, empty or irrelevant answers still need a code (apply the rule above).
 
-        If an answer does not match any category in the codebook, classify it as the closest option to:
-        "Incorrect mention".
-
-        The codebook may be written in Spanish.
-
-        ADDITIONAL RULES
-        - Do NOT hallucinate question_id values.
-        - Do NOT hallucinate Response_ID values.
-        - Do NOT change the format question_id-Response_ID.
-        - Do NOT reorder or alter identifiers.
-        - Always return exactly the identifiers provided in the input.
+        BEFORE RESPONDING
+        - Verify that every input key appears exactly once in your output.
 
         REMEMBER
         Return ONLY the Python dictionary and NOTHING else.
@@ -485,13 +519,16 @@ def process_question(
         for _, row in answers[question_answer].iterrows()
     }
     codebook_payload = {
-        row["code_id"]: row["code_text"]
-        for _, row in code_books[question].iterrows()
+        row["code_id"]: row["code_text"] for _, row in code_books[question].iterrows()
     }
 
     user_prompt = prompt_template.format(
         survey_data=survey_data_payload,
         codebook=codebook_payload,
+    )
+    user_prompt += (
+        f"\n\nThe survey data contains exactly {len(survey_data_payload)} keys. "
+        f"Your dictionary must contain exactly {len(survey_data_payload)} keys."
     )
     timeout = calculate_timeout(len(answers[question_answer]))
 
@@ -583,7 +620,7 @@ def process_question(
         )
         notify(
             "error",
-            f"Model response unsuccessfull for question: `{question}` with status code {response.status_code}. Body preview: {response_body_preview}"
+            f"Model response unsuccessfull for question: `{question}` with status code {response.status_code}. Body preview: {response_body_preview}",
         )
         response_info["usage"] = None
         response_info["error"] = (
@@ -637,8 +674,7 @@ def process_question(
                 question,
             )
             notify(
-                "error",
-                f"Error decoding model response for question `{question}`: {e}"
+                "error", f"Error decoding model response for question `{question}`: {e}"
             )
             response_info["error"] = str(e)
             response_info["coding_results_raw"] = response_body_preview
@@ -668,7 +704,9 @@ def process_question(
         fallback_df = fallback_df[fallback_df["codes"].map(bool)].reset_index(drop=True)
 
         if fallback_df.empty:
-            response_info["error"] = "Fallback local coding produced no confident matches"
+            response_info["error"] = (
+                "Fallback local coding produced no confident matches"
+            )
             response_info["coding_results_raw"] = response_content_cleaned[:500]
             logger.error(
                 "Fallback local coding failed for question `%s` after upstream no healthy upstream",
@@ -716,7 +754,7 @@ def process_question(
         #     file.write(coding_dict)
         notify(
             "error",
-            f"Error parsing Llama response to JSON for question `{question}`: {e}"
+            f"Error parsing Llama response to JSON for question `{question}`: {e}",
         )
         logger.error(
             "Error parsing coding dict for question `%s` (content_preview=%s)",
@@ -726,10 +764,13 @@ def process_question(
         return response_info
 
     expected_keys = set(answers[question_answer]["question_id-Response_ID"].tolist())
+
+    # Empty values count as uncoded
+    coding_result = {
+        k: v for k, v in coding_result.items() if v is not None and v != [] and v != ""
+    }
     returned_keys = set(coding_result.keys())
     matched_keys = expected_keys.intersection(returned_keys)
-    unexpected_keys = returned_keys.difference(expected_keys)
-    missing_keys = expected_keys.difference(returned_keys)
 
     if not matched_keys:
         response_info["error"] = "No valid identifiers matched expected survey keys"
@@ -742,6 +783,29 @@ def process_question(
             str(list(returned_keys)[:10]),
         )
         return response_info
+
+    uncoded = expected_keys.difference(matched_keys)
+    if uncoded:
+        logger.warning(
+            "Question `%s`: %s/%s answers uncoded, retrying",
+            question,
+            len(uncoded),
+            len(expected_keys),
+        )
+        recovered = code_missing_answers(
+            model,
+            system_prompt,
+            prompt_template,
+            {k: survey_data_payload[k] for k in uncoded},
+            codebook_payload,
+            question,
+        )
+        coding_result.update(recovered)
+        returned_keys = set(coding_result.keys())
+        matched_keys = expected_keys.intersection(returned_keys)
+
+    unexpected_keys = returned_keys.difference(expected_keys)
+    missing_keys = expected_keys.difference(returned_keys)
 
     if unexpected_keys or missing_keys:
         logger.warning(
@@ -884,7 +948,9 @@ def preprocessing(temp_file_name_xlsx: str, temp_file_name_sav: str):
 
         response_info = results.get(question, {})
         error = response_info.get("error") if isinstance(response_info, dict) else None
-        warning = response_info.get("warning") if isinstance(response_info, dict) else None
+        warning = (
+            response_info.get("warning") if isinstance(response_info, dict) else None
+        )
         coding_results_df = (
             response_info.get("coding_results")
             if isinstance(response_info, dict)
