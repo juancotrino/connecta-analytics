@@ -2308,8 +2308,6 @@ def getVarsForPlantilla(spss_file: BytesIO):
     row_num = 2
 
     vars_to_ignore = [
-        "s1",
-        "s2",
         "Response_ID",
         "IMAGEN",
         "MARCA",
@@ -4067,8 +4065,8 @@ def get_diferences_with_kpis(xlsx_pretables_file: BytesIO, xlsx_kpis_list: Bytes
                 cell.hyperlink = f"#{safe_name}!A1"
                 cell.font = enlace
                 cell.border=simple_border
-        merge_with_border_range(ws_index,f"M{start_row_tables}:M{start_row_tables+len(grillas_sheets)-1}",complete_border)
-        apply_outer_border_range(ws_index,f"N{start_row_tables}:O{start_row_tables+len(grillas_sheets)-1}",style_border_tables)
+        merge_with_border_range(ws_index,f"M{start_row_tables}:M{start_row_tables+len(abiertas_sheets)-1}",complete_border)
+        apply_outer_border_range(ws_index,f"N{start_row_tables}:O{start_row_tables+len(abiertas_sheets)-1}",style_border_tables)
 
     for row in ws_index.iter_rows():
         for cell in row:
